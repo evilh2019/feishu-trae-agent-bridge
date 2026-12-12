@@ -9,7 +9,14 @@ const {
 const {
   hasSessionId,
   shouldRetrySameStage,
+  shouldSkipReinject,
 } = require('./inject-policy');
+const { OrphanReplyRegistry } = require('./orphan-replies');
+const {
+  readOrphanStore,
+  writeOrphanStoreAtomic,
+  removeOrphanStore,
+} = require('./orphan-store');
 
 let outputChannel;
 
@@ -92,6 +99,7 @@ function initPaths() {
     FEISHU_USER_ID: CONFIG.FEISHU_USER_ID,
     REPLIES_DIR: repliesDir,
     SESSION_STATE_FILE: path.join(workDir, 'session_state.json'),
+    ORPHAN_STORE_FILE: path.join(workDir, 'orphan_replies.json'),
     BRIDGE_PID_FILE: path.join(workDir, 'bridge.pid'),
     BRIDGE_LOCK_DIR: path.join(workDir, '.bridge.lock'),
     BRIDGE_TIMEOUT: CONFIG.BRIDGE_TIMEOUT,
@@ -168,6 +176,35 @@ let isProcessing = false;  // 是否正在处理消息
 let replyWatcher = null;  // fs.watch 目录监听器
 let watchDetectedFiles = new Set();  // fs.watch 检测到的待处理文件
 let timingMap = new Map();  // 消息各阶段时间戳 { messageId: { t0, t1, t2, ... } }
+// 2026-12-12 TRA-2632 桥事故三项治理：
+// 1) injectionRecords：同 messageId 注入去重，重试在最小间隔内只续等不重投
+// 2) orphanReplies + orphanSweepTimer：giveup 后继续监听迟到 sideband，宽限期内仍发回飞书
+// 3) orphanInFlight：防止 fs.watch 与轮询器对同一文件双投递
+const injectionRecords = new Map();  // messageId -> { firstInjectedAt, lastInjectedAt, count }
+const orphanReplies = new OrphanReplyRegistry();
+let orphanSweepTimer = null;
+const orphanInFlight = new Set();
+
+/**
+ * 记录一次已确认的注入投递（拿到非空 sessionId 之后调用），并机会式回收陈旧记录。
+ * 预算锚点取 lastInjectedAt：每次合法重投都重新获得一个完整总预算窗口。
+ */
+function recordInjection(messageId) {
+  const nowMs = Date.now();
+  const prior = injectionRecords.get(messageId);
+  const record = {
+    firstInjectedAt: prior?.firstInjectedAt || nowMs,
+    lastInjectedAt: nowMs,
+    count: (prior?.count || 0) + 1,
+  };
+  injectionRecords.set(messageId, record);
+  for (const [id, rec] of injectionRecords) {
+    if (id !== messageId && nowMs - rec.lastInjectedAt > REINJECT_MIN_GAP_MS * 2) {
+      injectionRecords.delete(id);
+    }
+  }
+  return record;
+}
 
 // ========== 通用扩展点：入站拦截器（供独立「增强扩展」注册；本扩展不含任何具体增强逻辑）==========
 // 增强扩展侧用法：
@@ -290,6 +327,13 @@ const RETRY_WAIT_MS = 45000;         // 重试轮次等待窗口（失败后快�
 const LONG_TASK_HARD_CAP_MS = 30 * 60 * 1000;        // 运行超过 30 分钟：发一次超长提示，之后继续静默续等
 const PROGRESS_NOTICE_INTERVAL_MS = 10 * 60 * 1000;  // 运行中续等的进度提示限频（每 10 分钟至多一条）
 const ACK_DELAY_MS = 45000;                           // 注入成功后 45s 仍无回复：自动发「已开工」回执
+// giveup 后孤儿 sideband 宽限：事件处理已结束，但 Agent 迟到的回复文件在宽限期内
+// 落盘仍要发回飞书（旧链路直接丢弃，2026-12-12 事故中完工汇报因此永远没送达）。
+const ORPHAN_GRACE_MS = 10 * 60 * 1000;               // 孤儿登记存活 10 分钟
+const ORPHAN_SWEEP_MS = 30 * 1000;                    // 轮询清扫间隔（fs.watch 漏报兜底 + 过期清理）
+// 同 messageId 两次注入的最小间隔，与单次注入总预算对齐：预算内的重复事件/过早重试
+// 一律折叠为续等；预算耗尽后的合法 503 自愈重投（间隔必然 ≥ 预算）不受影响。
+const REINJECT_MIN_GAP_MS = LONG_TASK_HARD_CAP_MS;
 const SESSION_RESET_COMMANDS = ['/新对话', '/reset', '/new', '/重置对话'];
 // 注入超时：sendToAgentNonBlocking 内部会 await openViewContainer，某些窗口（如 Solo 会话窗）
 // 可能永不返回。没有超时会让整条链路永久挂起，sideband 超时与失败回执都不会触发。
@@ -1310,8 +1354,13 @@ async function startFullBridge(opts) {
     log('[保活] 自动重启，跳过 sideband 文件清理');
   }
 
+  // 先回放磁盘上的孤儿登记，再启动监听/轮询：保证上一进程未走完宽限期的
+  // 迟到 sideband 在本进程一上线就处于受监护状态（跨重启持久化，2026-12-12）。
+  attachOrphanPersistence();
   // 启动 fs.watch 目录监听（零延迟检测 sideband 文件）
   setupReplyWatcher();
+  // 启动孤儿 sideband 轮询清扫（fs.watch 漏报兜底 + 宽限过期清理）
+  startOrphanSweeper();
 
   // 启动 lark-cli event consume
   const args = [
@@ -1536,6 +1585,10 @@ function setupReplyWatcher() {
       if (filename.endsWith('.txt')) {
         log(`[fs.watch] 检测到文件事件: type=${eventType}, filename=${filename}`);
         watchDetectedFiles.add(filename);
+        // giveup 后的迟到 sideband：主事件循环已结束，由孤儿通道直接投递
+        if (orphanReplies.isLive(filename)) {
+          deliverOrphanReply(filename);
+        }
       }
     });
     log(`[fs.watch] replies 目录监听器已启动 (dir=${PATHS.REPLIES_DIR})`);
@@ -1551,6 +1604,126 @@ function cleanupReplyWatcher() {
     watchDetectedFiles.clear();
     log('[fs.watch] 目录监听器已关闭');
   }
+  if (orphanSweepTimer) {
+    clearInterval(orphanSweepTimer);
+    orphanSweepTimer = null;
+    orphanInFlight.clear();
+    log('[ORPHAN] 轮询清扫器已关闭');
+  }
+}
+
+/**
+ * sideband 文件双读一致性校验（模块级共享口径）：
+ * 50ms 内两次读取长度一致才认定写入完成，否则返回 null 等下一轮。
+ * handleFeishuEvent 内嵌的 tryReadSideband 与孤儿投递通道共用本函数。
+ */
+async function readStableSideband(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const firstRead = fs.readFileSync(filePath, 'utf8').trim();
+    if (!firstRead) return null;
+    await sleep(50);
+    if (!fs.existsSync(filePath)) return null;
+    const secondRead = fs.readFileSync(filePath, 'utf8').trim();
+    if (secondRead && secondRead.length === firstRead.length) {
+      return secondRead;
+    }
+    log(`[sideband] 文件仍在写入中: 首次${firstRead.length}字节, 二次${secondRead.length}字节, 等待下一轮 (${path.basename(filePath)})`);
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * 投递 giveup 后迟到的孤儿 sideband（TRA-2632 桥事故兜底 1）。
+ * 由 fs.watch 回调与定时轮询器共同驱动；in-flight 去重保证只投递一次，
+ * 文件校验复用 readStableSideband 的双读一致性口径，未就绪时保留登记等下一轮。
+ */
+async function deliverOrphanReply(fileName) {
+  if (!orphanReplies.isLive(fileName) || orphanInFlight.has(fileName)) {
+    return;
+  }
+  const record = orphanReplies.get(fileName);
+  if (!record) return;
+  orphanInFlight.add(fileName);
+  try {
+    const content = await readStableSideband(record.filePath);
+    if (content === null) {
+      // 文件未落盘/仍在写/已过期：存活期内留给下一次 watch 事件或轮询
+      if (!orphanReplies.isLive(fileName)) {
+        orphanReplies.consume(fileName);
+      }
+      return;
+    }
+    orphanReplies.consume(fileName);
+    try { fs.unlinkSync(record.filePath); } catch (e) { /* 已被删则忽略 */ }
+    log(`[ORPHAN] 迟到 sideband 校验通过，发回飞书: ${fileName}, ${content.length} 字符`);
+    await sendFeishuReply(content, record.chatId || null);
+  } catch (e) {
+    log(`[ORPHAN] 投递失败（保留登记等待轮询）: ${fileName}, ${e.message}`);
+  } finally {
+    orphanInFlight.delete(fileName);
+  }
+}
+
+/**
+ * 孤儿登记轮询器：fs.watch 在某些落盘时序下会漏报，定时扫描存活登记兜底，
+ * 同时清理已过宽限期的登记，避免 Map 无限增长。
+ */
+function startOrphanSweeper() {
+  if (orphanSweepTimer) return;
+  orphanSweepTimer = setInterval(() => {
+    try {
+      for (const record of orphanReplies.prune()) {
+        log(`[ORPHAN] 宽限到期未等到 sideband，清理登记: ${path.basename(record.filePath)}`);
+      }
+      for (const [fileName, record] of orphanReplies.liveEntries()) {
+        if (fs.existsSync(record.filePath)) {
+          deliverOrphanReply(fileName);
+        }
+      }
+    } catch (e) {
+      log(`[ORPHAN] 轮询清扫异常: ${e.message}`);
+    }
+  }, ORPHAN_SWEEP_MS);
+  if (typeof orphanSweepTimer.unref === 'function') orphanSweepTimer.unref();
+  log(`[ORPHAN] 轮询清扫器已启动 (interval=${ORPHAN_SWEEP_MS}ms, grace=${ORPHAN_GRACE_MS / 60000}min)`);
+}
+
+/**
+ * 挂载孤儿登记的 JSON 持久化并回放磁盘快照（跨重启存活，2026-12-12）。
+ * 幂等：桥在同宿主进程内保活重启时会再次调用，快照按 fileName 合并、磁盘为准。
+ * IO 失败只记日志：持久化是韧性增强，任何磁盘异常都不得阻断事件主链路。
+ */
+function attachOrphanPersistence() {
+  const storeFile = PATHS.ORPHAN_STORE_FILE;
+  let entries = [];
+  try {
+    entries = readOrphanStore(storeFile);
+  } catch (e) {
+    log(`[ORPHAN] 持久化快照读取失败，以空表启动: ${e.message}`);
+    entries = [];
+  }
+  const { loaded, skipped } = orphanReplies.loadSnapshot(entries);
+  if (loaded > 0 || skipped > 0) {
+    log(`[ORPHAN] 持久化快照回放: 恢复 ${loaded} 条孤儿登记，跳过畸形条目 ${skipped} 条 (${storeFile})`);
+  }
+  orphanReplies.setPersist((snapshot) => {
+    try {
+      if (snapshot.length === 0) {
+        if (removeOrphanStore(storeFile)) {
+          log('[ORPHAN] 登记已清空，移除孤儿快照文件');
+        }
+        return;
+      }
+      const { bytes } = writeOrphanStoreAtomic(storeFile, snapshot);
+      log(`[ORPHAN] 孤儿登记已持久化: ${snapshot.length} 条, ${bytes} 字节`);
+    } catch (e) {
+      log(`[ORPHAN] 持久化写入失败（不影响内存态运行）: ${e.message}`);
+    }
+  });
+  log('[ORPHAN] 持久化回调已挂载（跨重启宽限窗口生效）');
 }
 
 function enqueueEvent(event) {
@@ -1957,6 +2130,12 @@ async function handleFeishuEvent(event, attempt = 1) {
     log(`[handleFeishuEvent] watchDetectedFiles 清理: ${beforeSize} → ${afterSize} (保留当前消息的条目)`);
   }
 
+  // 同 messageId 的重复事件接管：先撤掉旧的孤儿登记，避免新处理流程与孤儿通道双投递
+  const supersededOrphan = orphanReplies.consume(expectedBase);
+  if (supersededOrphan) {
+    log(`[handleFeishuEvent] [ORPHAN] 同 messageId 新事件接管，移除旧孤儿登记 (messageId=${messageId?.substring(0, 16)}...)`);
+  }
+
   // 如果存在遗留文件（上次超时未清理），先删除
   if (fs.existsSync(sidebandFile)) {
     log(`[handleFeishuEvent] 发现遗留 sideband 文件，删除中... (messageId=${messageId?.substring(0, 16)}...)`);
@@ -1985,6 +2164,16 @@ async function handleFeishuEvent(event, attempt = 1) {
   const t0 = timingMap.get(messageId)?.t0 || Date.now();
   const t2 = Date.now();
   timingMap.set(messageId, { ...timingMap.get(messageId), t0, t2 });
+  // 注入去重（TRA-2632 桥事故兜底 2）：同 messageId 在最小间隔内的重复投递
+  // （lark 事件重投、递归重试）不再重复进入会话，直接跳到 sideband 等待段。
+  const priorInjection = injectionRecords.get(messageId);
+  const skipReinject = shouldSkipReinject(priorInjection, Date.now(), REINJECT_MIN_GAP_MS);
+  if (skipReinject) {
+    const gapSec = Math.round((Date.now() - priorInjection.lastInjectedAt) / 1000);
+    log(`[handleFeishuEvent] [DEDUPE] messageId=${messageId?.substring(0, 16)}... 距上次注入 ${gapSec}s < ${REINJECT_MIN_GAP_MS / 60000}min（历史第 ${priorInjection.count} 次注入），跳过重复注入，仅续等 sideband`);
+  }
+  // 注：if 包裹层为去重分支而设，内部 try/catch 缩进保持原样以最小化 diff
+  if (!skipReinject) {
   try {
     log(`[handleFeishuEvent] [PERF] T2 开始发送Agent: ${t2}ms, 距T0=${t2 - t0}ms, messageId=${messageId?.substring(0, 16)}...`);
     const result = await trySendToAgent(agentMessage, sidebandFile, chatKey, content);
@@ -2019,6 +2208,9 @@ async function handleFeishuEvent(event, attempt = 1) {
     sendResult = result.sendResult;
     const sessionId = sendResult?.sessionId;
     log(`[handleFeishuEvent] ✅ Agent 发送成功, sessionId: ${sessionId?.substring(0, 12) || '(无)'}, messageId=${messageId?.substring(0, 16)}...`);
+    // 确认进入可运行会话后再登记注入，作为去重与总预算锚点的依据
+    const injectionRecord = recordInjection(messageId);
+    log(`[handleFeishuEvent] [DEDUPE] 注入登记: 第 ${injectionRecord.count} 次, messageId=${messageId?.substring(0, 16)}...`);
 
     // 自动「已开工」回执：长任务在 600s 首轮窗口内先给用户确定性反馈，不必依赖 Agent 自觉写文件。
     // 定时器到期自检：回复文件已被消费（短任务已回完）则静默跳过。
@@ -2059,6 +2251,8 @@ async function handleFeishuEvent(event, attempt = 1) {
         saveSessionState();
         log(`[handleFeishuEvent] ✅ 重试成功, 新 sessionId: ${feishuSessionId.substring(0, 12)}..., messageId=${messageId?.substring(0, 16)}...`);
         sendResult = retryResult;
+        // 重置会话后的重试同样是一次确认投递，登记后去重与预算锚点才能覆盖该路径
+        recordInjection(messageId);
       } catch (e2) {
         log(`[handleFeishuEvent] ❌ 重试也失败: ${e2.message?.substring(0, 100)}, messageId=${messageId?.substring(0, 16)}...`);
         log(`[handleFeishuEvent] ❌ 错误回复发送到飞书`);
@@ -2073,6 +2267,7 @@ async function handleFeishuEvent(event, attempt = 1) {
       return;
     }
   }
+  }
 
   // 2. fs.watch + 自适应轮询：零延迟检测 sideband 文件
   const t4 = Date.now();
@@ -2082,6 +2277,10 @@ async function handleFeishuEvent(event, attempt = 1) {
   const maxWait = attempt === 1 ? FIRST_WAIT_MS : RETRY_WAIT_MS;
   log(`[handleFeishuEvent] 开始等待 Agent 回复 (sideband=${sidebandFile}, 第 ${attempt} 轮, 最大等待=${Math.floor(maxWait / 1000)}s, messageId=${messageId?.substring(0, 16)}...)`);
   const startTime = Date.now();
+  // 总预算锚点：递归重试会重置 startTime，但注入记录的 lastInjectedAt 跨轮次保留。
+  // 注入型工作对状态 API 不可见（恒返回 WaitingInput），续等时长以「距最近一次
+  // 确认注入」为准，而不是单轮 startTime（见 retry-policy 的总预算语义）。
+  const budgetAnchor = injectionRecords.get(messageId)?.lastInjectedAt || startTime;
   let status = null;
   let lastStatus = null;
   let pollCount = 0;
@@ -2095,23 +2294,8 @@ async function handleFeishuEvent(event, attempt = 1) {
   // 关键策略：连续读取两次 + 间隔 50ms + 长度一致 = 文件写入完成
   // 防止 Agent 正在写入时读到半截内容
   async function tryReadSideband() {
-    if (!fs.existsSync(sidebandFile)) return null;
-    try {
-      const firstRead = fs.readFileSync(sidebandFile, 'utf8').trim();
-      if (!firstRead) return null;
-      // 等 50ms 让文件系统 flush，再读一次比较长度
-      await sleep(50);
-      if (!fs.existsSync(sidebandFile)) return null;
-      const secondRead = fs.readFileSync(sidebandFile, 'utf8').trim();
-      if (secondRead && secondRead.length === firstRead.length) {
-        return secondRead;  // 长度一致 → 写入完成
-      }
-      // 长度不一致 → Agent 仍在写入，下一轮再说
-      log(`[handleFeishuEvent] sideband 文件仍在写入中: 首次${firstRead.length}字节, 二次${secondRead.length}字节, 等待下一轮`);
-      return null;
-    } catch (e) {
-      return null;
-    }
+    // 双读一致性口径已抽到模块级 readStableSideband，孤儿投递通道共用同一实现
+    return readStableSideband(sidebandFile);
   }
 
   // 立即首次检查（此时 Agent 已完成，文件应为最终状态，直接读取）
@@ -2249,23 +2433,24 @@ async function handleFeishuEvent(event, attempt = 1) {
     }
   }
 
-    // ── 等待窗口耗尽：按会话真实运行状态决策，长任务续等而不是误报「未响应」+ 重复注入 ──
+    // ── 等待窗口耗尽：总预算语义决策。状态 API 只作「肯定在跑」的正向信号，
+    //    终态/未知在预算内一律续等，sideband 文件才是完成信号（TRA-2632 桥事故修复）──
     let freshStatus = null;
     try {
       freshStatus = await vscode.commands.executeCommand('icube.chat.getSessionRunningStatus');
     } catch (_) {
-      // 状态命令失败 → 按未知处理，保守回退到重发自愈，绝不把未知当成仍在运行
+      // 状态命令失败 → 按未知处理：不解读为「已死」，续等与否完全交给总预算
     }
     status = freshStatus;
     const decision = decideTimeoutAction({
       status: freshStatus,
       attempt,
       maxRetries: MAX_RETRIES,
-      elapsedMs: Date.now() - startTime,
-      hardCapMs: LONG_TASK_HARD_CAP_MS,
+      elapsedMs: Date.now() - budgetAnchor,
+      totalBudgetMs: LONG_TASK_HARD_CAP_MS,
     });
     if (decision.action === 'extend') {
-      const waitedMin = Math.floor((Date.now() - startTime) / 60000);
+      const waitedMin = Math.floor((Date.now() - budgetAnchor) / 60000);
       if (decision.beyondHardCap && !hardCapNoticeSent) {
         hardCapNoticeSent = true;
         try {
@@ -2278,21 +2463,22 @@ async function handleFeishuEvent(event, attempt = 1) {
         } catch (_) { /* 忽略 */ }
         lastProgressNoticeAt = Date.now();
       }
-      log(`[handleFeishuEvent] [LONG-TASK] 会话仍在运行(status=${freshStatus})，续等一个窗口 ${Math.floor(FIRST_WAIT_MS / 1000)}s，不重发 (elapsed=${waitedMin}m, messageId=${messageId?.substring(0, 16)}...)`);
+      log(`[handleFeishuEvent] [LONG-TASK] 续等一个窗口 ${Math.floor(FIRST_WAIT_MS / 1000)}s，不重发 (status=${freshStatus || '未知'}, elapsed=${waitedMin}m, 预算=${LONG_TASK_HARD_CAP_MS / 60000}m, messageId=${messageId?.substring(0, 16)}...)`);
       windowDeadline = Date.now() + FIRST_WAIT_MS;
       continue;
     }
-    log(`[handleFeishuEvent] [TIMEOUT] 会话非运行态(status=${freshStatus || '未知'})且 sideband 缺失，跳出续等循环进入重发/兜底 (messageId=${messageId?.substring(0, 16)}...)`);
+    log(`[handleFeishuEvent] [TIMEOUT] 总预算耗尽且 sideband 缺失(status=${freshStatus || '未知'})，跳出续等循环进入重发/兜底 (messageId=${messageId?.substring(0, 16)}...)`);
     break;
   }
 
   // 超时处理：先检查 sideband 文件是否已就绪，防止消息丢失
   log(`[handleFeishuEvent] [TIMEOUT] ${Math.floor((Date.now() - startTime) / 1000)}秒等待超时, 共轮询${pollCount}次, watch命中${watchHitCount}次, 检查 sideband 文件 (messageId=${messageId?.substring(0, 16)}...)`);
 
-  // 无回复且会话已终态/状态未知（典型为模型 503 空回复）：若还有重试额度，自动重发消息继续等待。
-  // 注意：会话仍在运行的长任务已在上方续等循环处理，不会走到这里。
+  // 总预算耗尽仍无 sideband（典型为模型 503 空回复）：若还有重试额度，自动重发消息继续等待。
+  // 长任务在预算内的续等（含状态 API 恒终态的注入型工作）已在上方循环处理，不会走到这里。
+  // 递归重投会经过注入去重闸门：距上次注入已达整段预算，判定为合法自愈，不会被折叠。
   if (attempt <= MAX_RETRIES) {
-    log(`[handleFeishuEvent] [RETRY ${attempt}/${MAX_RETRIES}] ❌ 第 ${attempt} 轮会话非运行态且无回复，自动重发（下一轮等待 ${Math.floor(RETRY_WAIT_MS / 1000)}s）...`);
+    log(`[handleFeishuEvent] [RETRY ${attempt}/${MAX_RETRIES}] ❌ 第 ${attempt} 轮总预算耗尽且无回复，自动重发（下一轮等待 ${Math.floor(RETRY_WAIT_MS / 1000)}s）...`);
     if (attempt === 1) {
       try { await sendFeishuReply(`（Agent 未响应，正在自动重试，最多 ${MAX_RETRIES} 次…）`); } catch (e) { /* 忽略 */ }
     }
@@ -2364,6 +2550,15 @@ async function handleFeishuEvent(event, attempt = 1) {
     }
   }
 
+  // 兜底 1（TRA-2632 桥事故）：giveup 不等于丢弃。登记孤儿 sideband，
+  // 接下来 ORPHAN_GRACE_MS 内文件一旦落盘（fs.watch 或 30s 轮询），仍发回原对话。
+  orphanReplies.register(expectedBase, {
+    filePath: sidebandFile,
+    chatId,
+    ttlMs: ORPHAN_GRACE_MS,
+  });
+  log(`[handleFeishuEvent] [ORPHAN] 已登记孤儿 sideband，宽限 ${ORPHAN_GRACE_MS / 60000}min 内迟到回复仍会发回飞书: ${expectedBase}`);
+
   // 重试次数用尽，发送超时通知
   const tTimeout = Date.now();
   const p = timingMap.get(messageId) || {};
@@ -2382,7 +2577,7 @@ async function handleFeishuEvent(event, attempt = 1) {
   await sendFeishuReply('（Agent 回复读取超时，请重新发送消息）');
 }
 
-async function sendFeishuReply(replyText) {
+async function sendFeishuReply(replyText, chatIdOverride = null) {
   // 网关出站边界：依次应用出站钩子（增强扩展可加工回复文本）；无钩子时零开销
   let outText = replyText;
   if (outboundHooks.length > 0) {
@@ -2392,6 +2587,9 @@ async function sendFeishuReply(replyText) {
   }
   const textLength = outText?.length || 0;
   log(`[sendFeishuReply] 准备发送回复: ${textLength} 字符, 前50字符: "${outText?.substring(0, 50)}"`);
+  // 孤儿投递发生在原事件处理结束之后，全局 activeChatId 可能已被后续消息改写，
+  // 因此允许调用方显式指定目标对话；默认仍走当前活动对话。
+  const targetChatId = chatIdOverride || activeChatId;
   return new Promise((resolve) => {
     // 使用 --content 参数（JSON 格式），安全处理特殊字符
     const contentJson = JSON.stringify({ text: outText });
@@ -2401,13 +2599,13 @@ async function sendFeishuReply(replyText) {
       'im', '+messages-send',
       '--as', 'bot'
     ];
-    if (activeChatId) {
-      args.push('--chat-id', activeChatId);
+    if (targetChatId) {
+      args.push('--chat-id', targetChatId);
     } else {
       args.push('--user-id', PATHS.FEISHU_USER_ID);
     }
     args.push('--content', contentJson);
-    log(`[sendFeishuReply] 路由目标: ${activeChatId ? 'chat_id=' + activeChatId.substring(0, 12) + '...' : 'user_id=' + (PATHS.FEISHU_USER_ID || '').substring(0, 10) + '...'}`);
+    log(`[sendFeishuReply] 路由目标: ${targetChatId ? 'chat_id=' + targetChatId.substring(0, 12) + '...' : 'user_id=' + (PATHS.FEISHU_USER_ID || '').substring(0, 10) + '...'}`);
 
     execFile(PATHS.LARK_CLI, args, { maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
       if (error) {
@@ -2436,7 +2634,7 @@ function activate(context) {
 
   log('========================================');
   log('Feishu Trae Agent Bridge 扩展已激活');
-  log(`版本: 0.1.9 (关键修复：复用必须显式传 sessionId——不传会被静默丢弃；无回复自动重试最多 10 次)`);
+  log(`版本: 0.2.3 (孤儿 sideband 登记 JSON 持久化，宽限窗口跨重启存活；含 0.2.2 总预算语义/注入去重/孤儿宽限投递)`);
   log(`激活时间: ${new Date().toISOString()}`);
   log(`lark-cli: ${PATHS.LARK_CLI || '(未找到)'}`);
   log(`工作目录: ${PATHS.WORK_DIR}`);
@@ -2543,6 +2741,8 @@ function deactivate() {
     bridgeProcess = null;
   }
   releaseBridgeLock();
+  // 关闭 fs.watch 与孤儿 sideband 轮询器（均为扩展宿主侧资源，不随子进程退出）
+  cleanupReplyWatcher();
   // 持久化 session 状态，重启后恢复
   saveSessionState();
   if (outputChannel) {

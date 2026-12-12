@@ -1,10 +1,12 @@
 # Runtime files
 replies/
 session_state.json
+session_state.json.bak-*
 bridge.log
 debug.log
 bridge.pid
 .bridge.lock/
+launchd-setenv.log
 
 # OS files
 .DS_Store
