@@ -2,6 +2,10 @@ const vscode = require('vscode');
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const {
+  decideTimeoutAction,
+  shouldSendProgressNotice,
+} = require('./retry-policy');
 
 let outputChannel;
 
@@ -276,6 +280,11 @@ const SESSION_RESET_TIMEOUT = 12 * 60 * 60 * 1000;  // 12 小时无消息自动�
 const MAX_RETRIES = 10;              // Agent 无回复（如模型 503 空回复）时，最多自动重发 10 次
 const FIRST_WAIT_MS = 600000;        // 首轮等待窗口（容纳长任务）
 const RETRY_WAIT_MS = 45000;         // 重试轮次等待窗口（失败后快速重发）
+// 长任务保护：等待窗口耗尽时，若 getSessionRunningStatus 显示会话仍在运行，则续等而不是
+// 重发——旧逻辑无法区分「还在干活」和「503 空回复」，长任务会被误报「未响应」并重复注入。
+const LONG_TASK_HARD_CAP_MS = 30 * 60 * 1000;        // 运行超过 30 分钟：发一次超长提示，之后继续静默续等
+const PROGRESS_NOTICE_INTERVAL_MS = 10 * 60 * 1000;  // 运行中续等的进度提示限频（每 10 分钟至多一条）
+const ACK_DELAY_MS = 45000;                           // 注入成功后 45s 仍无回复：自动发「已开工」回执
 const SESSION_RESET_COMMANDS = ['/新对话', '/reset', '/new', '/重置对话'];
 // 注入超时：sendToAgentNonBlocking 内部会 await openViewContainer，某些窗口（如 Solo 会话窗）
 // 可能永不返回。没有超时会让整条链路永久挂起，sideband 超时与失败回执都不会触发。
@@ -1975,6 +1984,18 @@ async function handleFeishuEvent(event, attempt = 1) {
     sendResult = result.sendResult;
     const sessionId = sendResult?.sessionId;
     log(`[handleFeishuEvent] ✅ Agent 发送成功, sessionId: ${sessionId?.substring(0, 12) || '(无)'}, messageId=${messageId?.substring(0, 16)}...`);
+
+    // 自动「已开工」回执：长任务在 600s 首轮窗口内先给用户确定性反馈，不必依赖 Agent 自觉写文件。
+    // 定时器到期自检：回复文件已被消费（短任务已回完）则静默跳过。
+    if (attempt === 1) {
+      const ackTimer = setTimeout(async () => {
+        try {
+          if (fs.existsSync(sidebandFile)) return;
+          await sendFeishuReply('✅ 已收到消息，Agent 开始处理。完成后会自动回复，长任务可能需要数分钟，无需重发。');
+        } catch (_) { /* 回执失败不影响主链路 */ }
+      }, ACK_DELAY_MS);
+      if (typeof ackTimer.unref === 'function') ackTimer.unref();
+    }
   } catch (e) {
     log(`[handleFeishuEvent] ❌ Agent 发送失败: ${e.message?.substring(0, 100)}, messageId=${messageId?.substring(0, 16)}...`);
     log(`[handleFeishuEvent] ❌ 错误堆栈: ${e.stack?.substring(0, 200) || '无'}`);
@@ -2022,6 +2043,10 @@ async function handleFeishuEvent(event, attempt = 1) {
   let lastStatus = null;
   let pollCount = 0;
   let watchHitCount = 0;
+  // 长任务续等状态：内层等待窗口耗尽时，按会话真实运行状态决定续等还是重发（见 retry-policy）
+  let windowDeadline = Date.now() + maxWait;
+  let lastProgressNoticeAt = startTime;
+  let hardCapNoticeSent = false;
 
   // 辅助：尝试读取 sideband 文件（含完整性校验）
   // 关键策略：连续读取两次 + 间隔 50ms + 长度一致 = 文件写入完成
@@ -2084,7 +2109,10 @@ async function handleFeishuEvent(event, attempt = 1) {
     log(`[handleFeishuEvent] 立即检查: sideband 文件尚未生成，进入轮询等待`);
   }
 
-  while (Date.now() - startTime < maxWait) {
+  // 外层续等循环：内层窗口耗尽后，若会话仍在运行则刷新窗口继续等；只有会话终态/状态未知
+  // 且 sideband 缺失才 break 到下方旧的重发逻辑。内层循环体保持原缩进以缩小 diff。
+  while (true) {
+  while (Date.now() < windowDeadline) {
     const elapsed = Date.now() - startTime;
     let replyContent = null;
 
@@ -2178,12 +2206,50 @@ async function handleFeishuEvent(event, attempt = 1) {
     }
   }
 
+    // ── 等待窗口耗尽：按会话真实运行状态决策，长任务续等而不是误报「未响应」+ 重复注入 ──
+    let freshStatus = null;
+    try {
+      freshStatus = await vscode.commands.executeCommand('icube.chat.getSessionRunningStatus');
+    } catch (_) {
+      // 状态命令失败 → 按未知处理，保守回退到重发自愈，绝不把未知当成仍在运行
+    }
+    status = freshStatus;
+    const decision = decideTimeoutAction({
+      status: freshStatus,
+      attempt,
+      maxRetries: MAX_RETRIES,
+      elapsedMs: Date.now() - startTime,
+      hardCapMs: LONG_TASK_HARD_CAP_MS,
+    });
+    if (decision.action === 'extend') {
+      const waitedMin = Math.floor((Date.now() - startTime) / 60000);
+      if (decision.beyondHardCap && !hardCapNoticeSent) {
+        hardCapNoticeSent = true;
+        try {
+          await sendFeishuReply(`⏳ Agent 已持续处理超过 ${Math.floor(LONG_TASK_HARD_CAP_MS / 60000)} 分钟仍在运行，桥接继续等待回复，无需重发。`);
+        } catch (_) { /* 忽略 */ }
+        lastProgressNoticeAt = Date.now();
+      } else if (shouldSendProgressNotice(Date.now(), lastProgressNoticeAt, PROGRESS_NOTICE_INTERVAL_MS)) {
+        try {
+          await sendFeishuReply(`⏳ Agent 仍在处理中（已等待 ${waitedMin} 分钟），完成后自动回复，无需重发。`);
+        } catch (_) { /* 忽略 */ }
+        lastProgressNoticeAt = Date.now();
+      }
+      log(`[handleFeishuEvent] [LONG-TASK] 会话仍在运行(status=${freshStatus})，续等一个窗口 ${Math.floor(FIRST_WAIT_MS / 1000)}s，不重发 (elapsed=${waitedMin}m, messageId=${messageId?.substring(0, 16)}...)`);
+      windowDeadline = Date.now() + FIRST_WAIT_MS;
+      continue;
+    }
+    log(`[handleFeishuEvent] [TIMEOUT] 会话非运行态(status=${freshStatus || '未知'})且 sideband 缺失，跳出续等循环进入重发/兜底 (messageId=${messageId?.substring(0, 16)}...)`);
+    break;
+  }
+
   // 超时处理：先检查 sideband 文件是否已就绪，防止消息丢失
   log(`[handleFeishuEvent] [TIMEOUT] ${Math.floor((Date.now() - startTime) / 1000)}秒等待超时, 共轮询${pollCount}次, watch命中${watchHitCount}次, 检查 sideband 文件 (messageId=${messageId?.substring(0, 16)}...)`);
 
-  // 无回复：若还有重试额度，自动重发消息继续等待（应对模型 503 等导致的空回复）
+  // 无回复且会话已终态/状态未知（典型为模型 503 空回复）：若还有重试额度，自动重发消息继续等待。
+  // 注意：会话仍在运行的长任务已在上方续等循环处理，不会走到这里。
   if (attempt <= MAX_RETRIES) {
-    log(`[handleFeishuEvent] [RETRY ${attempt}/${MAX_RETRIES}] ❌ 第 ${attempt} 轮无回复，自动重发（下一轮等待 ${Math.floor(RETRY_WAIT_MS / 1000)}s）...`);
+    log(`[handleFeishuEvent] [RETRY ${attempt}/${MAX_RETRIES}] ❌ 第 ${attempt} 轮会话非运行态且无回复，自动重发（下一轮等待 ${Math.floor(RETRY_WAIT_MS / 1000)}s）...`);
     if (attempt === 1) {
       try { await sendFeishuReply(`（Agent 未响应，正在自动重试，最多 ${MAX_RETRIES} 次…）`); } catch (e) { /* 忽略 */ }
     }
