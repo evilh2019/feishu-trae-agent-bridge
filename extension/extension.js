@@ -10,18 +10,19 @@ const {
 let outputChannel;
 
 // ========== 可配置项 ==========
-// 用户需修改以下配置适配自己的环境
+// 环境相关配置一律从环境变量读取，代码库不保存任何本机实值（profile/open_id 属个人标识）。
+// macOS 图形界面启动的 Trae 不继承 shell 环境，需用 launchctl setenv 注入后再启动 Trae。
 const CONFIG = {
-  // lark-cli 路径（留空自动探测 Trae 安装路径）
-  LARK_CLI: '',
+  // lark-cli 路径（留空则走 findLarkCli 自动探测；兼容旧变量名 LARK_CLI_PATH）
+  LARK_CLI: process.env.FEISHU_BRIDGE_LARK_CLI || process.env.LARK_CLI_PATH || '',
   // lark-cli profile 名称（通过 lark-cli config 命令配置）
-  LARK_PROFILE: 'xiaot1',
+  LARK_PROFILE: process.env.FEISHU_BRIDGE_LARK_PROFILE || 'xiaot1',
   // 飞书用户 open_id（从飞书开放平台获取，格式: ou_xxx）
-  FEISHU_USER_ID: '',
+  FEISHU_USER_ID: process.env.FEISHU_BRIDGE_USER_ID || '',
   // Bridge 工作目录（留空使用用户主目录下的 feishu-trae-agent-bridge）
-  WORK_DIR: '',
+  WORK_DIR: process.env.FEISHU_BRIDGE_WORK_DIR || '',
   // lark-cli event consume 超时（默认 3600s = 1 小时）
-  BRIDGE_TIMEOUT: '3600s',
+  BRIDGE_TIMEOUT: process.env.FEISHU_BRIDGE_TIMEOUT || '3600s',
 };
 
 // ========== 自动探测 lark-cli ==========

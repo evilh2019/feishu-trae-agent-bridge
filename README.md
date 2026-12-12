@@ -40,18 +40,26 @@
    git clone https://github.com/evilh2019/feishu-trae-agent-bridge.git
    ```
 
-2. **配置扩展**
+2. **配置环境变量**
 
-   编辑 `extension/extension.js` 顶部的 `CONFIG` 对象：
-   ```javascript
-   const CONFIG = {
-     LARK_CLI: '',           // lark-cli 路径（留空自动探测）
-     LARK_PROFILE: 'xiaot1', // lark-cli profile 名称
-     FEISHU_USER_ID: '',     // ⚠️ 填入你的飞书 open_id (ou_xxx)
-     WORK_DIR: '',           // Bridge 工作目录（留空自动使用 ~/feishu-trae-agent-bridge）
-     BRIDGE_TIMEOUT: '3600s',
-   };
+   扩展从环境变量读取环境相关配置，**不需要也不应该修改 `extension.js` 里的 `CONFIG`**（代码库不保存任何本机实值）：
+
+   | 环境变量 | 用途 | 默认值 |
+   |---|---|---|
+   | `FEISHU_BRIDGE_LARK_CLI` | lark-cli 绝对路径（留空自动探测；兼容旧变量 `LARK_CLI_PATH`） | 自动探测 |
+   | `FEISHU_BRIDGE_LARK_PROFILE` | lark-cli profile 名称 | `xiaot1` |
+   | `FEISHU_BRIDGE_USER_ID` | 飞书 open_id（`ou_xxx`），单聊兜底路由必填 | 空 |
+   | `FEISHU_BRIDGE_WORK_DIR` | Bridge 工作目录 | `~/feishu-trae-agent-bridge` |
+   | `FEISHU_BRIDGE_TIMEOUT` | lark-cli event consume 超时 | `3600s` |
+
+   macOS 上从图形界面启动的 Trae 不继承 shell 环境，用 `launchctl` 注入后重启 Trae：
+   ```bash
+   launchctl setenv FEISHU_BRIDGE_LARK_CLI /opt/homebrew/bin/lark-cli
+   launchctl setenv FEISHU_BRIDGE_LARK_PROFILE <你的 profile>
+   launchctl setenv FEISHU_BRIDGE_USER_ID ou_xxx
+   # 然后完全退出并重新打开 Trae
    ```
+   从终端启动 Trae 时也可以直接 `export` 上述变量。
 
 3. **加载扩展**
 
