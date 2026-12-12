@@ -4,6 +4,7 @@ session_state.json
 bridge.log
 debug.log
 bridge.pid
+.bridge.lock/
 
 # OS files
 .DS_Store

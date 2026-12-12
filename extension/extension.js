@@ -84,6 +84,7 @@ function initPaths() {
     REPLIES_DIR: repliesDir,
     SESSION_STATE_FILE: path.join(workDir, 'session_state.json'),
     BRIDGE_PID_FILE: path.join(workDir, 'bridge.pid'),
+    BRIDGE_LOCK_DIR: path.join(workDir, '.bridge.lock'),
     BRIDGE_TIMEOUT: CONFIG.BRIDGE_TIMEOUT,
     LOG_FILE: path.join(workDir, 'bridge.log'),
     WORK_DIR: workDir,
@@ -91,6 +92,59 @@ function initPaths() {
 }
 
 let PATHS; // 运行时配置，由 activate() 初始化
+
+// ========== 单实例锁 ==========
+// Trae 可能同时存在多个 extension host（Plugin helper），每个都会 activate 一次。
+// 同一个 app 下多个 lark-cli event consume 会互相抢事件/重复投递，因此只有
+// 抢到锁的实例才启动 consume；其它实例只记日志、不启动。
+let bridgeLockHeld = false;
+const BRIDGE_LOCK_OWNER = 'owner.pid';
+
+function isPidAlive(pid) {
+  if (!pid || Number.isNaN(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM'; // 进程存在但无权限
+  }
+}
+
+function acquireBridgeLock() {
+  const lockDir = PATHS.BRIDGE_LOCK_DIR;
+  try {
+    fs.mkdirSync(lockDir); // 原子创建
+  } catch (e) {
+    if (e.code !== 'EEXIST') {
+      log(`[单实例] 创建锁失败: ${e.message}`);
+      return false;
+    }
+    let ownerPid = null;
+    try {
+      ownerPid = parseInt(fs.readFileSync(path.join(lockDir, BRIDGE_LOCK_OWNER), 'utf8').trim(), 10);
+    } catch (_) { /* 忽略 */ }
+    if (isPidAlive(ownerPid)) {
+      log(`[单实例] 锁已被 PID ${ownerPid} 持有，本实例跳过 consume`);
+      return false;
+    }
+    log(`[单实例] 发现残留锁（持有者 PID ${ownerPid || '未知'} 已不在），回收后重试`);
+    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch (_) { /* 忽略 */ }
+    try { fs.mkdirSync(lockDir); } catch (_) { return false; }
+  }
+  try {
+    fs.writeFileSync(path.join(lockDir, BRIDGE_LOCK_OWNER), String(process.pid), 'utf8');
+  } catch (_) { /* 忽略 */ }
+  bridgeLockHeld = true;
+  log(`[单实例] 已获取桥接锁 (PID ${process.pid}, lock=${lockDir})`);
+  return true;
+}
+
+function releaseBridgeLock() {
+  if (!bridgeLockHeld) return;
+  bridgeLockHeld = false;
+  try { fs.rmSync(PATHS.BRIDGE_LOCK_DIR, { recursive: true, force: true }); } catch (_) { /* 忽略 */ }
+  log('[单实例] 已释放桥接锁');
+}
 
 let bridgeProcess = null;
 let isBridgeRunning = false;
@@ -148,7 +202,16 @@ async function startAdapter(id) {
   if (entry.running) { log(`[gateway] 适配器已在运行: ${id}`); return true; }
   try {
     if (typeof entry.adapter.configure === 'function') entry.adapter.configure({ logger: log });
-    if (typeof entry.adapter.start === 'function') await entry.adapter.start({ logger: log });
+    let started = true;
+    if (typeof entry.adapter.start === 'function') {
+      const r = await entry.adapter.start({ logger: log });
+      if (r === false) started = false;
+    }
+    if (!started) {
+      entry.running = false;
+      log(`[gateway] 适配器未启动（适配器自行判定，如单实例锁被其他实例持有）: ${id}`);
+      return false;
+    }
     entry.running = true;
     entry.startedAt = Date.now();
     log(`[gateway] ✅ 适配器已启动: ${id}`);
@@ -214,6 +277,31 @@ const MAX_RETRIES = 10;              // Agent 无回复（如模型 503 空回�
 const FIRST_WAIT_MS = 600000;        // 首轮等待窗口（容纳长任务）
 const RETRY_WAIT_MS = 45000;         // 重试轮次等待窗口（失败后快速重发）
 const SESSION_RESET_COMMANDS = ['/新对话', '/reset', '/new', '/重置对话'];
+// 注入超时：sendToAgentNonBlocking 内部会 await openViewContainer，某些窗口（如 Solo 会话窗）
+// 可能永不返回。没有超时会让整条链路永久挂起，sideband 超时与失败回执都不会触发。
+const INJECT_TIMEOUT_MS = 8000;
+
+// 统一的注入调用：加超时 + 阶段日志；超时抛 code=BRIDGE_INJECT_TIMEOUT 的错误
+async function sendToAgentCommand(inputs, options, phase) {
+  const started = Date.now();
+  log(`[Session] 注入(${phase}) 开始...`);
+  try {
+    const r = await withTimeout(
+      vscode.commands.executeCommand('icube.chat.sendToAgentNonBlocking', inputs, options),
+      INJECT_TIMEOUT_MS
+    );
+    log(`[Session] 注入(${phase}) 返回 (${Date.now() - started}ms)`);
+    return r;
+  } catch (e) {
+    const msg = e?.message || String(e);
+    if (msg.startsWith('Timeout after ')) {
+      const err = new Error(`注入超时(${phase}, ${Date.now() - started}ms): Trae 未响应发送命令`);
+      err.code = 'BRIDGE_INJECT_TIMEOUT';
+      throw err;
+    }
+    throw e;
+  }
+}
 
 function log(msg) {
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -1149,9 +1237,16 @@ async function startFullBridge(opts) {
 
   if (isBridgeRunning) {
     log('桥接已在运行，先停止...');
-    stopFullBridge();
+    stopFullBridge({ keepLock: true });
     await sleep(1000);
     bridgeManuallyStopped = false;  // stopFullBridge 会置 true，这里重新清除
+  }
+
+  // 单实例锁：多 extension host 并发 activate 时，只有持锁者启动 consume
+  if (!bridgeLockHeld && !acquireBridgeLock()) {
+    log('[单实例] 另一实例正在运行桥接，本实例不启动 consume（避免重复事件/重复回复）');
+    isBridgeRunning = false;
+    return false;
   }
 
   // 创建 replies 目录
@@ -1268,7 +1363,8 @@ async function startFullBridge(opts) {
   vscode.window.showInformationMessage('Feishu Trae Agent Bridge: 完整桥接已启动，等待飞书消息');
 }
 
-function stopFullBridge() {
+function stopFullBridge(opts) {
+  const keepLock = !!(opts && opts.keepLock === true);
   // 标记为手动停止：阻止保活机制自动重启
   bridgeManuallyStopped = true;
   if (bridgeRestartTimer) {
@@ -1291,6 +1387,7 @@ function stopFullBridge() {
   }
   messageQueue = [];
   isProcessing = false;
+  if (!keepLock) releaseBridgeLock();
 }
 
 // 内置适配器：飞书。传输逻辑仍在本扩展原位（startFullBridge/stopFullBridge），此处仅包一层描述符注册进网关。
@@ -1636,9 +1733,20 @@ async function trySendToAgent(message, sidebandFile, chatKey, rawContent) {
   let currentSession = null;
   let landedSessionId = null;   // 本条消息最终确认落入的 session
   try {
-    currentSession = (await vscode.commands.executeCommand('icube.chat.getCurrentSessionId')) || null;
+    // 同一条 icube 命令通道：上一次挂起的 openViewContainer 可能让后续命令全部不返回，
+    // 因此连只读的 getCurrentSessionId 也必须加超时，否则整条链路仍会永久挂起。
+    currentSession = (await withTimeout(
+      vscode.commands.executeCommand('icube.chat.getCurrentSessionId'),
+      3000
+    )) || null;
   } catch (e) {
-    log(`[Session] 读取当前会话失败: ${e.message?.substring(0, 50)}`);
+    const probeMsg = e?.message || String(e);
+    log(`[Session] 读取当前会话失败: ${probeMsg.substring(0, 50)}`);
+    if (probeMsg.startsWith('Timeout after ')) {
+      const err = new Error('注入超时(probe, 3000ms): getCurrentSessionId 无返回，icube 命令通道可能已被上一次挂起的注入阻塞');
+      err.code = 'BRIDGE_INJECT_TIMEOUT';
+      return { injectTimeout: err };
+    }
   }
   if (forceNew) {
     log('[Session] 已标记强制新建（/new 或重置）');
@@ -1650,14 +1758,15 @@ async function trySendToAgent(message, sidebandFile, chatKey, rawContent) {
   // 关键：必须显式传 sessionId。实测不传 sessionId 时 sendToAgentNonBlocking 会静默
   // no-op、返回无 sessionId，消息根本进不了会话（对照本仓库 09:53 成功日志）。
   let reused = false;
+  let injectTimeout = null;    // 注入超时：同一窗口后续策略也会超时，需立即终止
   if (feishuSessionId && !forceNew) {
     const samePanel = currentSession === feishuSessionId;
     log(`[Session] 复用存档 session: ${feishuSessionId.substring(0, 12)}...${samePanel ? '（即当前面板）' : ''}`);
     try {
-      const r = await vscode.commands.executeCommand(
-        'icube.chat.sendToAgentNonBlocking',
+      const r = await sendToAgentCommand(
         [message],
-        { enableUnstableFields: true, sessionId: feishuSessionId }
+        { enableUnstableFields: true, sessionId: feishuSessionId },
+        'reuse'
       );
       const gotId = r?.sessionId || null;
       log(`[Session] 复用发送返回 sessionId: ${gotId ? gotId.substring(0, 12) + '...' : '无'}`);
@@ -1666,12 +1775,29 @@ async function trySendToAgent(message, sidebandFile, chatKey, rawContent) {
         reused = true;
         landedSessionId = gotId;
         log('[Session] ✅ 复用成功（已确认投递）');
+      } else if (currentSession) {
+        // 命令内部始终发往「窗口当前活动会话」，传入的 sessionId 会被忽略；返回 id 也可能
+        // 指向后台 side chat（18:43 实测：返回 6b1d24a1，消息实际跑在活动会话 6b1cba）。
+        // 因此已有存档时不覆盖映射，避免被 side chat id 带偏；无存档时才用 currentSession。
+        sendResult = r || {};
+        reused = true;
+        landedSessionId = feishuSessionId || currentSession;
+        log(gotId
+          ? `[Session] ✅ 返回 id ${gotId.substring(0, 12)}... 与存档不一致（疑似 side chat），保留存档落点: ${landedSessionId.substring(0, 12)}...`
+          : `[Session] ✅ 命令未返回 id，消息已发往当前活动会话，沿用存档落点: ${landedSessionId.substring(0, 12)}...`);
       } else {
-        log('[Session] ⚠️ 未确认投递（无返回 id），消息可能被静默丢弃 → 将回退当前面板重发');
+        log('[Session] ⚠️ 未确认投递（无返回 id 且无当前面板）→ 将尝试新建 session');
       }
     } catch (e) {
       log(`[Session] 复用发送失败: ${e.message?.substring(0, 60)}`);
+      if (e.code === 'BRIDGE_INJECT_TIMEOUT') injectTimeout = e;
     }
+  }
+
+  // 注超时后，同一窗口的回退/新建策略同样会超时 → 直接终止，交给上层回执
+  if (injectTimeout) {
+    log('[Session] ❌ 注入超时：跳过回退与新建策略（同一扩展宿主内的重试也会超时）');
+    return { injectTimeout };
   }
 
   // B. 复用未成功 → 回退：优先发到「当前聚焦面板」（agent 必运行）；无面板/回退失败才新建
@@ -1680,62 +1806,62 @@ async function trySendToAgent(message, sidebandFile, chatKey, rawContent) {
       log(`[Session] ⚠️ 存档会话不可运行${feishuSessionId ? '（' + feishuSessionId.substring(0, 12) + '...）' : ''}，回退发送到当前面板: ${currentSession.substring(0, 12)}...`);
       try {
         // 同样必须显式传 sessionId（不传会被静默丢弃）
-        sendResult = (await vscode.commands.executeCommand(
-          'icube.chat.sendToAgentNonBlocking',
+        sendResult = (await sendToAgentCommand(
           [message],
-          { enableUnstableFields: true, sessionId: currentSession }
+          { enableUnstableFields: true, sessionId: currentSession },
+          'panel'
         )) || {};
-        landedSessionId = sendResult?.sessionId || currentSession;
+        // 只信命令返回的 sessionId；若为空但未超时，说明消息仍发往了命令内部的
+        // 当前活动会话，按 currentSession 记录真实落点（命令忽略传入 sessionId）。
+        landedSessionId = sendResult?.sessionId || currentSession || null;
       } catch (e) {
         log(`[Session] 回退发送到当前面板失败: ${e.message?.substring(0, 60)}`);
         sendResult = null;
+        if (e.code === 'BRIDGE_INJECT_TIMEOUT') {
+          log('[Session] ❌ 注入超时：跳过新建 session 策略');
+          return { injectTimeout: e };
+        }
       }
     }
-    if (!sendResult) {
-      // 首次消息 / /new 或重置 / 无当前面板 / 回退失败 → 新建
+    if (!landedSessionId) {
+      // 首次消息 / /new 或重置 / 当前面板空投 / 回退失败 → 新建真正可运行的 session
       const why = forceNew ? '强制新建 session' : (currentSession ? '回退失败，创建新 session' : '无当前面板，创建新 session');
       log(`[Session] ${why}`);
       try {
-        sendResult = await vscode.commands.executeCommand(
-          'icube.chat.sendToAgentNonBlocking',
+        sendResult = await sendToAgentCommand(
           [message],
-          { enableUnstableFields: true, newSession: true }
+          { enableUnstableFields: true, newSession: true },
+          'new'
         );
         landedSessionId = sendResult?.sessionId || null;
         log(`[Session] 新 session 创建成功: ${landedSessionId ? landedSessionId.substring(0, 12) + '...' : '无'}`);
       } catch (e) {
         log(`[Session] 新建 session 失败: ${e.message?.substring(0, 60)}`);
         sendResult = null;
+        if (e.code === 'BRIDGE_INJECT_TIMEOUT') {
+          log('[Session] ❌ 注入超时：终止发送');
+          return { injectTimeout: e };
+        }
       }
     }
   }
 
-  // C. 确认本条消息实际落入的 session，写回该对话专属映射（回读兜底）
-  let finalSessionId = landedSessionId || sendResult?.sessionId || null;
+  // C. 只有命令明确返回 sessionId 才算注入生效。
+  //    不再用「回读当前会话」兜底：回读到的可能只是窗口共享的 currentSessionId，
+  //    与实际落点无关（18:37 实测空投后回读仍返回 6b1cba...），会把映射污染成假成功。
+  const finalSessionId = landedSessionId || null;
   if (!finalSessionId) {
-    try {
-      const cur = (await vscode.commands.executeCommand('icube.chat.getCurrentSessionId')) || null;
-      if (cur) {
-        finalSessionId = cur;
-        log(`[Session] 返回无 sessionId，回读当前会话: ${cur.substring(0, 12)}...`);
-      } else if (feishuSessionId) {
-        finalSessionId = feishuSessionId;
-      }
-    } catch (e) {
-      log(`[Session] 回读当前会话失败: ${e.message?.substring(0, 50)}`);
-      if (feishuSessionId) finalSessionId = feishuSessionId;
-    }
+    log('[Session] ❌ 注入未生效：复用/面板/新建三条策略都没有返回 sessionId');
+    return { injectFailed: true };
   }
-  if (finalSessionId) {
-    if (finalSessionId !== feishuSessionId) {
-      log(`[Session] 保存对话 ${key.substring(0, 12)} 的 session: ${finalSessionId.substring(0, 12)}...`);
-    }
-    feishuSessionId = finalSessionId;
-    feishuSessionLastUsed = Date.now();
-    chatSessions.set(key, { sessionId: finalSessionId, lastUsed: feishuSessionLastUsed });
-    pendingNewChats.delete(key);  // 已成功发送，清除强制新建标记
-    saveSessionState();
+  if (finalSessionId !== feishuSessionId) {
+    log(`[Session] 保存对话 ${key.substring(0, 12)} 的 session: ${finalSessionId.substring(0, 12)}...`);
   }
+  feishuSessionId = finalSessionId;
+  feishuSessionLastUsed = Date.now();
+  chatSessions.set(key, { sessionId: finalSessionId, lastUsed: feishuSessionLastUsed });
+  pendingNewChats.delete(key);  // 已成功发送，清除强制新建标记
+  saveSessionState();
 
   return { sendResult };
 }
@@ -1822,11 +1948,27 @@ async function handleFeishuEvent(event, attempt = 1) {
     timingMap.set(messageId, { ...timingMap.get(messageId), t3 });
     log(`[handleFeishuEvent] [PERF] T3 Agent发送完成: ${t3}ms, 发送耗时=${t3 - t2}ms, 距T0=${t3 - t0}ms`);
 
+    // 注入超时（Trae 命令无返回）：不再尝试其它策略，直接回执飞书
+    if (result.injectTimeout) {
+      log(`[handleFeishuEvent] ❌ 注入超时，回复飞书: ${result.injectTimeout.message?.substring(0, 80)}`);
+      timingMap.delete(messageId);
+      await sendFeishuReply('桥接注入超时：Trae 未响应发送命令，消息没有进入会话。请稍后重发。');
+      return;
+    }
+
     // 处理 session 重置指令
     if (result.resetCommand) {
       log(`[handleFeishuEvent] 用户触发重置指令，回复: ${result.replyText?.substring(0, 50)}`);
       timingMap.delete(messageId);
       await sendFeishuReply(result.replyText);
+      return;
+    }
+
+    // 注入未生效（命令返回空 sessionId，消息等于空投）：不再等 600s sideband
+    if (result.injectFailed) {
+      log('[handleFeishuEvent] ❌ 注入未生效（无 sessionId），回复飞书');
+      timingMap.delete(messageId);
+      await sendFeishuReply('桥接注入未生效：Trae 没有返回可运行的 sessionId，消息未进入会话。请确认目标窗口已打开 Chat 面板后重试。');
       return;
     }
 
@@ -1842,10 +1984,10 @@ async function handleFeishuEvent(event, attempt = 1) {
       log(`[handleFeishuEvent] 检测到对话 ${chatKey?.substring(0, 12)}... 有保存的 session (${feishuSessionId?.substring(0, 12)}...), 重置后重试...`);
       resetFeishuSession('复用失败', chatKey);
       try {
-        const retryResult = await vscode.commands.executeCommand(
-          'icube.chat.sendToAgentNonBlocking',
+        const retryResult = await sendToAgentCommand(
           [agentMessage],
-          { enableUnstableFields: true, newSession: true }
+          { enableUnstableFields: true, newSession: true },
+          'retry'
         );
         feishuSessionId = retryResult?.sessionId || null;
         feishuSessionLastUsed = Date.now();
@@ -2291,6 +2433,7 @@ function deactivate() {
     try { bridgeProcess.kill(); } catch (e) { /* 忽略 */ }
     bridgeProcess = null;
   }
+  releaseBridgeLock();
   // 持久化 session 状态，重启后恢复
   saveSessionState();
   if (outputChannel) {
