@@ -6,6 +6,10 @@ const {
   decideTimeoutAction,
   shouldSendProgressNotice,
 } = require('./retry-policy');
+const {
+  hasSessionId,
+  shouldRetrySameStage,
+} = require('./inject-policy');
 
 let outputChannel;
 
@@ -290,6 +294,9 @@ const SESSION_RESET_COMMANDS = ['/新对话', '/reset', '/new', '/重置对话']
 // 注入超时：sendToAgentNonBlocking 内部会 await openViewContainer，某些窗口（如 Solo 会话窗）
 // 可能永不返回。没有超时会让整条链路永久挂起，sideband 超时与失败回执都不会触发。
 const INJECT_TIMEOUT_MS = 8000;
+// 同一阶段拿到空 sessionId 后，重试前的短延迟：等 openViewContainer 首次挂载的
+// chat 视图完成 session store hydration（竞态窗口通常在百毫秒级，1s 足够覆盖）。
+const INJECT_RETRY_DELAY_MS = 1000;
 
 // 统一的注入调用：加超时 + 阶段日志；超时抛 code=BRIDGE_INJECT_TIMEOUT 的错误
 async function sendToAgentCommand(inputs, options, phase) {
@@ -311,6 +318,31 @@ async function sendToAgentCommand(inputs, options, phase) {
     }
     throw e;
   }
+}
+
+// 带投递验证的注入。sendToAgentNonBlocking 在本窗口无挂载会话时内部报
+// "no session found"，但错误被 .catch 吞掉、命令仍 resolve 空 sessionId，
+// 所以只有非空 sessionId 才能证明消息进入了可运行会话。
+// 空 id 时短延迟同阶段重试一次（覆盖视图挂载 hydration 竞态）；仍空则返回
+// ok:false，由上层按 reuse → panel → new 逐级升级，绝不伪造落点。
+async function injectWithVerify(inputs, options, phase) {
+  let lastResult = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const result = await sendToAgentCommand(inputs, options, `${phase}#${attempt}`);
+    lastResult = result;
+    if (hasSessionId(result)) {
+      if (attempt > 1) {
+        log(`[Session] ✅ ${phase} 阶段第 ${attempt} 次注入确认投递: ${result.sessionId.substring(0, 12)}...`);
+      }
+      return { ok: true, result, sessionId: result.sessionId };
+    }
+    if (shouldRetrySameStage(attempt)) {
+      log(`[Session] ⚠️ ${phase} 阶段第 ${attempt} 次注入返回空 sessionId（本窗口无挂载会话），${INJECT_RETRY_DELAY_MS}ms 后同阶段重试`);
+      await sleep(INJECT_RETRY_DELAY_MS);
+    }
+  }
+  log(`[Session] ❌ ${phase} 阶段两次注入均返回空 sessionId，升级到下一策略`);
+  return { ok: false, result: lastResult, sessionId: null };
 }
 
 function log(msg) {
@@ -1765,38 +1797,34 @@ async function trySendToAgent(message, sidebandFile, chatKey, rawContent) {
   }
 
   // A. 有存档且未强制新建 → 复用
-  // 关键：必须显式传 sessionId。实测不传 sessionId 时 sendToAgentNonBlocking 会静默
-  // no-op、返回无 sessionId，消息根本进不了会话（对照本仓库 09:53 成功日志）。
+  // 注意：sendToAgentNonBlocking 的实现不读 options.sessionId，它只发给本窗口
+  // getCurrentSession()，支持的选项只有 newSession/agentName/modelName；传 sessionId
+  // 仅作前向兼容。命令在本窗口无挂载会话时会吞掉 "no session found" 并 resolve 空 id，
+  // 所以这里只认非空返回 id——空 id 一律视为未投递，升级到面板/新建策略，禁止粉饰。
   let reused = false;
   let injectTimeout = null;    // 注入超时：同一窗口后续策略也会超时，需立即终止
   if (feishuSessionId && !forceNew) {
     const samePanel = currentSession === feishuSessionId;
     log(`[Session] 复用存档 session: ${feishuSessionId.substring(0, 12)}...${samePanel ? '（即当前面板）' : ''}`);
     try {
-      const r = await sendToAgentCommand(
+      const v = await injectWithVerify(
         [message],
         { enableUnstableFields: true, sessionId: feishuSessionId },
         'reuse'
       );
-      const gotId = r?.sessionId || null;
-      log(`[Session] 复用发送返回 sessionId: ${gotId ? gotId.substring(0, 12) + '...' : '无'}`);
-      if (gotId && gotId === feishuSessionId) {
-        sendResult = r;
+      if (v.ok) {
+        sendResult = v.result;
         reused = true;
-        landedSessionId = gotId;
-        log('[Session] ✅ 复用成功（已确认投递）');
-      } else if (currentSession) {
-        // 命令内部始终发往「窗口当前活动会话」，传入的 sessionId 会被忽略；返回 id 也可能
-        // 指向后台 side chat（18:43 实测：返回 6b1d24a1，消息实际跑在活动会话 6b1cba）。
-        // 因此已有存档时不覆盖映射，避免被 side chat id 带偏；无存档时才用 currentSession。
-        sendResult = r || {};
-        reused = true;
-        landedSessionId = feishuSessionId || currentSession;
-        log(gotId
-          ? `[Session] ✅ 返回 id ${gotId.substring(0, 12)}... 与存档不一致（疑似 side chat），保留存档落点: ${landedSessionId.substring(0, 12)}...`
-          : `[Session] ✅ 命令未返回 id，消息已发往当前活动会话，沿用存档落点: ${landedSessionId.substring(0, 12)}...`);
+        landedSessionId = v.sessionId;
+        if (v.sessionId === feishuSessionId) {
+          log('[Session] ✅ 复用成功（已确认投递到存档会话）');
+        } else {
+          // 非空 id 即证明消息进入了本窗口的可运行会话；以真实落点更新映射，
+          // 不再保留可能已跨窗口失效的存档 id（跨窗口时旧存档本来就够不着）。
+          log(`[Session] ✅ 消息确认投递到本窗口活动会话 ${v.sessionId.substring(0, 12)}...（与存档不同，以真实落点更新映射）`);
+        }
       } else {
-        log('[Session] ⚠️ 未确认投递（无返回 id 且无当前面板）→ 将尝试新建 session');
+        log('[Session] ⚠️ 复用阶段未确认投递（空 sessionId）→ 升级到面板/新建策略');
       }
     } catch (e) {
       log(`[Session] 复用发送失败: ${e.message?.substring(0, 60)}`);
@@ -1815,15 +1843,17 @@ async function trySendToAgent(message, sidebandFile, chatKey, rawContent) {
     if (!forceNew && currentSession) {
       log(`[Session] ⚠️ 存档会话不可运行${feishuSessionId ? '（' + feishuSessionId.substring(0, 12) + '...）' : ''}，回退发送到当前面板: ${currentSession.substring(0, 12)}...`);
       try {
-        // 同样必须显式传 sessionId（不传会被静默丢弃）
-        sendResult = (await sendToAgentCommand(
+        // 命令不读传入的 sessionId，只发本窗口当前活动会话；传 id 仅作前向兼容。
+        // 空返回不再用 currentSession 粉饰：保持 landedSessionId=null，落入新建分支。
+        const v = await injectWithVerify(
           [message],
           { enableUnstableFields: true, sessionId: currentSession },
           'panel'
-        )) || {};
-        // 只信命令返回的 sessionId；若为空但未超时，说明消息仍发往了命令内部的
-        // 当前活动会话，按 currentSession 记录真实落点（命令忽略传入 sessionId）。
-        landedSessionId = sendResult?.sessionId || currentSession || null;
+        );
+        if (v.ok) {
+          sendResult = v.result;
+          landedSessionId = v.sessionId;
+        }
       } catch (e) {
         log(`[Session] 回退发送到当前面板失败: ${e.message?.substring(0, 60)}`);
         sendResult = null;
@@ -1834,17 +1864,21 @@ async function trySendToAgent(message, sidebandFile, chatKey, rawContent) {
       }
     }
     if (!landedSessionId) {
-      // 首次消息 / /new 或重置 / 当前面板空投 / 回退失败 → 新建真正可运行的 session
-      const why = forceNew ? '强制新建 session' : (currentSession ? '回退失败，创建新 session' : '无当前面板，创建新 session');
+      // 首次消息 / /new 或重置 / 跨窗口空投（面板阶段空 id）/ 回退失败
+      // → newSession 在持锁窗口本地新建并挂载 side chat，保证真实投递
+      const why = forceNew ? '强制新建 session' : (currentSession ? '回退未确认投递，创建新 session' : '无当前面板，创建新 session');
       log(`[Session] ${why}`);
       try {
-        sendResult = await sendToAgentCommand(
+        const v = await injectWithVerify(
           [message],
           { enableUnstableFields: true, newSession: true },
           'new'
         );
-        landedSessionId = sendResult?.sessionId || null;
-        log(`[Session] 新 session 创建成功: ${landedSessionId ? landedSessionId.substring(0, 12) + '...' : '无'}`);
+        if (v.ok) {
+          sendResult = v.result;
+          landedSessionId = v.sessionId;
+        }
+        log(`[Session] 新 session 创建结果: ${landedSessionId ? landedSessionId.substring(0, 12) + '...' : '无（空 sessionId）'}`);
       } catch (e) {
         log(`[Session] 新建 session 失败: ${e.message?.substring(0, 60)}`);
         sendResult = null;
@@ -2011,11 +2045,19 @@ async function handleFeishuEvent(event, attempt = 1) {
           { enableUnstableFields: true, newSession: true },
           'retry'
         );
-        feishuSessionId = retryResult?.sessionId || null;
+        // 与 trySendToAgent 同一判定口径：空 sessionId = 消息没有进入任何可运行会话，
+        // 继续往下只会傻等 sideband 到超时，直接回执失败并终止。
+        if (!hasSessionId(retryResult)) {
+          log(`[handleFeishuEvent] ❌ 重置重试返回空 sessionId（消息未投递），终止, messageId=${messageId?.substring(0, 16)}...`);
+          timingMap.delete(messageId);
+          await sendFeishuReply('Agent 发送失败：Trae 未返回可运行的会话（空 sessionId），请确认聊天面板可用后重试。');
+          return;
+        }
+        feishuSessionId = retryResult.sessionId;
         feishuSessionLastUsed = Date.now();
-        if (feishuSessionId) chatSessions.set(chatKey, { sessionId: feishuSessionId, lastUsed: feishuSessionLastUsed });
+        chatSessions.set(chatKey, { sessionId: feishuSessionId, lastUsed: feishuSessionLastUsed });
         saveSessionState();
-        log(`[handleFeishuEvent] ✅ 重试成功, 新 sessionId: ${retryResult?.sessionId?.substring(0, 12) || '(无)'}, messageId=${messageId?.substring(0, 16)}...`);
+        log(`[handleFeishuEvent] ✅ 重试成功, 新 sessionId: ${feishuSessionId.substring(0, 12)}..., messageId=${messageId?.substring(0, 16)}...`);
         sendResult = retryResult;
       } catch (e2) {
         log(`[handleFeishuEvent] ❌ 重试也失败: ${e2.message?.substring(0, 100)}, messageId=${messageId?.substring(0, 16)}...`);
