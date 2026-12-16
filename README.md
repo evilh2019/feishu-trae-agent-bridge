@@ -11,7 +11,7 @@
 - **Session 智能复用**：按 `chat_id` 固定映射，确认落点才复用、失败回退当前面板
 - **全链路日志**：7 模块标签体系，覆盖每个环节
 - **PERF 性能计时**：7 阶段时间戳，覆盖所有退出路径
-- **超时保护 + 自动重试**：600s 首轮等待；若 Agent 无回复（如模型 503 空回复）则自动重发，最多重试 10 次（每轮 45s），全部失败后仍有 30s 宽限期恢复
+- **超时保护 + 长任务续等 + 自动重试**：注入成功后 45s 无回复先回「已开工」回执；600s 窗口耗尽时按 `getSessionRunningStatus` 区分——会话仍在运行就续等（每 10 分钟一条进度提示，不重发、不误报），只有会话已终态仍无 sideband（如模型 503 空回复）才自动重发，最多重试 10 次（每轮 45s），全部失败后仍有 30s 宽限期恢复
 - **Sideband 协议**：创造性地用文件协议绕过 Trae 内部状态读取限制
 
 ## 🏗️ 架构
@@ -40,18 +40,26 @@
    git clone https://github.com/evilh2019/feishu-trae-agent-bridge.git
    ```
 
-2. **配置扩展**
+2. **配置环境变量**
 
-   编辑 `extension/extension.js` 顶部的 `CONFIG` 对象：
-   ```javascript
-   const CONFIG = {
-     LARK_CLI: '',           // lark-cli 路径（留空自动探测）
-     LARK_PROFILE: 'xiaot1', // lark-cli profile 名称
-     FEISHU_USER_ID: '',     // ⚠️ 填入你的飞书 open_id (ou_xxx)
-     WORK_DIR: '',           // Bridge 工作目录（留空自动使用 ~/feishu-trae-agent-bridge）
-     BRIDGE_TIMEOUT: '3600s',
-   };
+   扩展从环境变量读取环境相关配置，**不需要也不应该修改 `extension.js` 里的 `CONFIG`**（代码库不保存任何本机实值）：
+
+   | 环境变量 | 用途 | 默认值 |
+   |---|---|---|
+   | `FEISHU_BRIDGE_LARK_CLI` | lark-cli 绝对路径（留空自动探测；兼容旧变量 `LARK_CLI_PATH`） | 自动探测 |
+   | `FEISHU_BRIDGE_LARK_PROFILE` | lark-cli profile 名称 | `xiaot1` |
+   | `FEISHU_BRIDGE_USER_ID` | 飞书 open_id（`ou_xxx`），单聊兜底路由必填 | 空 |
+   | `FEISHU_BRIDGE_WORK_DIR` | Bridge 工作目录 | `~/feishu-trae-agent-bridge` |
+   | `FEISHU_BRIDGE_TIMEOUT` | lark-cli event consume 超时 | `3600s` |
+
+   macOS 上从图形界面启动的 Trae 不继承 shell 环境，用 `launchctl` 注入后重启 Trae：
+   ```bash
+   launchctl setenv FEISHU_BRIDGE_LARK_CLI /opt/homebrew/bin/lark-cli
+   launchctl setenv FEISHU_BRIDGE_LARK_PROFILE <你的 profile>
+   launchctl setenv FEISHU_BRIDGE_USER_ID ou_xxx
+   # 然后完全退出并重新打开 Trae
    ```
+   从终端启动 Trae 时也可以直接 `export` 上述变量。
 
 3. **加载扩展**
 
@@ -106,15 +114,18 @@ Bridge 用 fs.watch + 自适应轮询检测文件 → 读取内容 → 发回飞
 - **落点确认**：以复用/回退/新建三条路径中确认的实际落点写回该 `chat_id` 的映射，必要时回读 `getCurrentSessionId` 兜底
 - **状态持久化**：`session_state.json` 存 `{ version: 2, chats: { <chat_id>: { sessionId, lastUsed } } }`
 
-### 无回复自动重试
+### 长任务续等与无回复自动重试
 
-Agent 长时间不写 sideband 文件（常见于自定义模型 provider 返回 `503`、产出空回复）时，桥接不会立刻判超时，而是**自动把同一条消息重发给会话**，最多 10 次：
+桥接在等待 sideband 文件期间会持续轮询 `icube.chat.getSessionRunningStatus`，据此区分「Agent 还在干活」和「模型空回复」，不再把长任务误判成未响应、也不再向会话重复注入同一条消息：
 
-- **首轮**等待 600s，容纳正常的长任务
-- **重试轮**每轮等待 45s（此时首轮已确认失败，快速重发以等模型恢复）
+- **已开工回执**：消息注入成功后 45s 仍看不到回复文件，自动回一条 `✅ 已收到消息，Agent 开始处理…`；短任务在 45s 内回完则不发
+- **运行中续等**：首轮 600s 窗口耗尽时，若会话状态不是终态（`WaitingInput`/`Idle`），刷新窗口继续等，**不重发消息、不发未响应告警**；每 10 分钟回一条 `⏳ Agent 仍在处理中（已等待 N 分钟）…`，运行超过 30 分钟额外提示一次后继续静默等待
+- **终态才重试**：只有会话已回到终态（或状态命令持续失败、状态未知）且 sideband 仍缺失，才判定为模型 503/空回复，自动把同一条消息重发给会话，最多 10 次
+- **重试轮**每轮等待 45s（首轮已确认失败，快速重发以等模型恢复）
 - 首次重试时向飞书回一条 `（Agent 未响应，正在自动重试，最多 10 次…）`，让你知道系统在自愈
 - 10 次全部无回复后，才发送最终的 `（Agent 回复读取超时，请重新发送消息）`
-- 日志关键字：`[RETRY n/10] ❌ 第 n 轮无回复，自动重发`
+- 日志关键字：`[LONG-TASK] 会话仍在运行…续等`、`[RETRY n/10] ❌ 第 n 轮会话非运行态且无回复，自动重发`
+- 决策逻辑在 `extension/retry-policy.js`（不依赖 vscode 的纯函数），`npm test`（`node --test`）覆盖全部决策分支
 
 ### PERF 7 阶段计时
 

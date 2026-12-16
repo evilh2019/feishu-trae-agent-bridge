@@ -2,12 +2,15 @@
   "name": "feishu-trae-agent-bridge",
   "displayName": "Feishu Trae Agent Bridge",
   "description": "飞书消息到 Trae CN Agent 的桥接扩展 - 让飞书消息在 Trae Agent 中处理，支持多轮对话、保活自动重连、全链路日志和性能计时",
-  "version": "0.1.9",
+  "version": "0.2.3",
   "publisher": "evilh2019",
   "license": "MIT",
   "private": false,
   "engines": {
     "vscode": "^1.84.0"
+  },
+  "scripts": {
+    "test": "node --test ."
   },
   "activationEvents": [
     "onStartupFinished"
